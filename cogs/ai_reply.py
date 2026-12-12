@@ -82,6 +82,10 @@ DEEP_EMPTY_TEXT = "深く考えてほしい内容も添えてメンションし�
 # ただし即時返答の明示（URGENT_TRIGGERS）が含まれるメンションと、Deepは従来通りGroqが即答する。
 FALLBACK_DELAY_SECONDS = 600   # 連携先Claudeの応答を待つ時間（秒）。超えたらGroqがフォールバック返答する
 ACK_REACTION = "👍"   # メンション検知と同時にコード側が付ける受付表示。巡回側のClaudeは処理開始時に内容に合う別の絵文字を追加する
+# BotへのDMもメンションと同じ分担で対応する。ただし対象はこのサーバー
+# （深志学術ネットワーク）のメンバーだけに絞り、それ以外からのDMは無視する。
+# DMの本文・送信者情報はBot側のログへ出さない（ログは message_id のみ）。
+DM_HOME_GUILD_ID = 1502415792036249734
 URGENT_TRIGGERS = (
     # 日本語（「すぐに返答」「いますぐに」のような即時返答の明示）
     "すぐに返答", "すぐ返答", "いますぐ", "今すぐ", "すぐに答えて", "すぐに返して",
@@ -209,7 +213,8 @@ class RateLimited(Exception):
 
 
 class AIReply(commands.Cog):
-    """Botへのメンション・通知付き返信にGroq AIで返答する。"""
+    """Botへのメンション・DMに返答する（通常は連携先Claude、緊急・Deep・
+    フォールバックはGroq AI）。DMは深志学術ネットワークのメンバーだけが対象。"""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -432,51 +437,82 @@ class AIReply(commands.Cog):
         day, count = self._deep_daily.get(user_id, (today, 0))
         self._deep_daily[user_id] = (today, (count if day == today else 0) + 1)
 
+    async def _is_home_member(self, user_id: int) -> bool:
+        """深志学術ネットワークのメンバーかどうか（DM対応の対象判定）。"""
+        guild = self.bot.get_guild(DM_HOME_GUILD_ID)
+        if guild is None:
+            return False
+        if guild.get_member(user_id) is not None:
+            return True
+        try:
+            await guild.fetch_member(user_id)
+        except discord.HTTPException:
+            return False
+        return True
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        if not AI_REPLY_ENABLED or self.bot.user is None or message.guild is None:
+        if not AI_REPLY_ENABLED or self.bot.user is None:
             return
         if message.author.bot or message.mention_everyone:
             return
-        if not any(user.id == self.bot.user.id for user in message.mentions):
-            return
-        manual = self.bot.get_cog("ManualDM")
-        if manual is not None and manual.claims(message):
-            return   # 「◯◯で回答して」の指名手動返答は ManualDM が処理する
-        if not self._allowed_place(message):
-            return
+        # BotへのDM（1対1）はメンションなしでも宛先がBotなので対応する。
+        # 対象は深志学術ネットワークのメンバーだけ（それ以外は無視）。
+        is_dm = message.guild is None
+        if is_dm:
+            if getattr(message.channel, "type", None) != discord.ChannelType.private:
+                return
+            if not await self._is_home_member(message.author.id):
+                return
+        else:
+            if not any(user.id == self.bot.user.id for user in message.mentions):
+                return
+            manual = self.bot.get_cog("ManualDM")
+            if manual is not None and manual.claims(message):
+                return   # 「◯◯で回答して」の指名手動返答は ManualDM が処理する
+            if not self._allowed_place(message):
+                return
 
         await self._ack(message)   # 検知の合図。Groq担当分はこの直後に返答する
         question = self._clean(message).strip()
-        if message.attachments:
-            question += "\n（添付ファイルあり。内容は読めません）"
-        question = question.strip()
-        if not question.replace("（添付ファイルあり。内容は読めません）", "").strip():
-            await self._safe_reply(message, EMPTY_TEXT)
-            return
+        if not question:
+            if is_dm and message.attachments:
+                pass   # 添付だけのDMは、添付情報つきで連携先へ渡す
+            elif is_dm:
+                return   # 本文も添付もないDM（スタンプ等）は無視する
+            else:
+                await self._safe_reply(message, EMPTY_TEXT)
+                return
         deep_body = detect_deep(question)
         deep = deep_body is not None
         if deep:
             question = deep_body
             # トリガーだけで内容がない場合。返信なら返信先について考える使い方を許可する
-            if (not question.replace("（添付ファイルあり。内容は読めません）", "").strip()
-                    and message.reference is None):
+            if not question and message.reference is None:
                 await self._safe_reply(message, DEEP_EMPTY_TEXT)
                 return
+        # Groqへ渡す質問文には添付の注記を付ける（連携先へ渡す本文には付けない。
+        # DMの添付はキュー項目の attachments として別に渡る）
+        groq_question = question
+        if message.attachments:
+            groq_question = (question + "\n（添付ファイルあり。内容は読めません）").strip()
         if not deep:
             tokuhen = self.bot.get_cog("Tokuhen")   # 前期特編の時間割はAIを使わず即答する（利用回数にも数えない）
             if tokuhen is not None and await tokuhen.try_handle(message, question):
                 return
         if deep or is_urgent(question):
-            await self._respond(message, question, deep)
+            await self._respond(message, groq_question, deep)
         else:
-            # 通常のメンションは連携先Claudeが処理する。リレーが有効なら
+            # 通常のメンション・DMは連携先Claudeが処理する。リレーが有効なら
             # キューへ渡し、Groqは即答せず、一定時間たっても返信がなければ
             # フォールバックとして答える
             relay = self._relay_cog()
             if relay is not None and relay.enabled:
-                await relay.enqueue_mention(message, question)
-            self._schedule_fallback(message, question)
+                if is_dm:
+                    await relay.enqueue_dm(message, question)
+                else:
+                    await relay.enqueue_mention(message, question)
+            self._schedule_fallback(message, groq_question)
 
     async def _respond(self, message: discord.Message, question: str, deep: bool):
         """Groqで即時に返答する本体。緊急メンション・Deepと、フォールバック時に使う。"""
@@ -522,11 +558,16 @@ class AIReply(commands.Cog):
                                 question[:DEEP_MAX_QUESTION_CHARS] or "返信先の内容について深く考えて答えてください。",
                                 deep=True)
                             answer = await self._ask(
-                                prompt, self._persona_for(message.guild.id), message.author.id,
+                                prompt, self._persona_for(
+                                    message.guild.id if message.guild else None),
+                                message.author.id,
                                 deep=True, want_search=deep_search_requested(question))
                         else:
                             prompt = await self._build_prompt(message, question[:MAX_QUESTION_CHARS])
-                            answer = await self._ask(prompt, self._persona_for(message.guild.id), message.author.id)
+                            answer = await self._ask(
+                                prompt, self._persona_for(
+                                    message.guild.id if message.guild else None),
+                                message.author.id)
                     except RateLimited as error:
                         self._blocked_until = time.monotonic() + error.retry_after
                         answer = self._rate_text(error.retry_after)

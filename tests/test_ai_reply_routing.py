@@ -40,13 +40,40 @@ def make_message(content, msg_id=10):
     )
 
 
-def make_routing_cog():
+def make_routing_cog(member=True, relay=None):
     cog = AIReply.__new__(AIReply)
-    cog.bot = SimpleNamespace(user=SimpleNamespace(id=999), get_cog=lambda name: None)
+    not_found = ar.discord.HTTPException(
+        SimpleNamespace(status=404, reason="Not Found"), "Unknown Member")
+    guild = SimpleNamespace(
+        get_member=lambda uid: object() if member else None,
+        fetch_member=AsyncMock(
+            return_value=object() if member else None,
+            side_effect=None if member else not_found),
+    )
+    cog.bot = SimpleNamespace(
+        user=SimpleNamespace(id=999),
+        get_cog=lambda name: relay if name == "RelayBridge" else None,
+        get_guild=lambda gid: guild if gid == ar.DM_HOME_GUILD_ID else None,
+    )
     cog._respond = AsyncMock()
     cog.scheduled = []
     cog._schedule_fallback = lambda message, question: cog.scheduled.append((message, question))
     return cog
+
+
+def make_dm_message(content, msg_id=20, attachments=None):
+    return SimpleNamespace(
+        id=msg_id,
+        guild=None,
+        content=content,
+        attachments=attachments or [],
+        mentions=[],
+        mention_everyone=False,
+        reference=None,
+        author=SimpleNamespace(id=1, bot=False, display_name="質問者"),
+        channel=SimpleNamespace(id=6, type=ar.discord.ChannelType.private),
+        add_reaction=AsyncMock(),
+    )
 
 
 class RoutingTests(unittest.IsolatedAsyncioTestCase):
@@ -77,6 +104,62 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         await cog.on_message(make_message("<@999> 深く考えて、なぜ空は青いの？"))
         cog._respond.assert_awaited_once()
         self.assertTrue(cog._respond.await_args.args[2])   # deep
+        self.assertEqual(cog.scheduled, [])
+
+
+def make_relay_stub():
+    return SimpleNamespace(enabled=True, enqueue_mention=AsyncMock(),
+                           enqueue_dm=AsyncMock())
+
+
+class DmRoutingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_member_dm_waits_for_claude(self):
+        relay = make_relay_stub()
+        cog = make_routing_cog(relay=relay)
+        message = make_dm_message("天気は？")
+        await cog.on_message(message)
+        cog._respond.assert_not_awaited()
+        relay.enqueue_dm.assert_awaited_once_with(message, "天気は？")
+        relay.enqueue_mention.assert_not_awaited()
+        self.assertEqual(cog.scheduled, [(message, "天気は？")])
+        message.add_reaction.assert_awaited_once_with(ar.ACK_REACTION)
+
+    async def test_non_member_dm_is_ignored(self):
+        relay = make_relay_stub()
+        cog = make_routing_cog(member=False, relay=relay)
+        message = make_dm_message("天気は？")
+        await cog.on_message(message)
+        cog._respond.assert_not_awaited()
+        relay.enqueue_dm.assert_not_awaited()
+        self.assertEqual(cog.scheduled, [])
+        message.add_reaction.assert_not_awaited()
+
+    async def test_urgent_dm_goes_to_groq_immediately(self):
+        relay = make_relay_stub()
+        cog = make_routing_cog(relay=relay)
+        await cog.on_message(make_dm_message("すぐに返答して、天気は？"))
+        cog._respond.assert_awaited_once()
+        relay.enqueue_dm.assert_not_awaited()
+        self.assertEqual(cog.scheduled, [])
+
+    async def test_attachment_only_dm_is_enqueued(self):
+        relay = make_relay_stub()
+        cog = make_routing_cog(relay=relay)
+        attachment = SimpleNamespace(filename="a.png", url="https://example.invalid/a.png",
+                                     size=10, content_type="image/png")
+        message = make_dm_message("", attachments=[attachment])
+        await cog.on_message(message)
+        relay.enqueue_dm.assert_awaited_once_with(message, "")
+        # Groqフォールバック用の質問文には添付の注記が付く
+        self.assertEqual(cog.scheduled,
+                         [(message, "（添付ファイルあり。内容は読めません）")])
+
+    async def test_empty_dm_is_ignored(self):
+        relay = make_relay_stub()
+        cog = make_routing_cog(relay=relay)
+        message = make_dm_message("")
+        await cog.on_message(message)
+        relay.enqueue_dm.assert_not_awaited()
         self.assertEqual(cog.scheduled, [])
 
 

@@ -82,6 +82,13 @@ Discordコマンド:
 on_interaction で受け付ける。押せるのは管理者（APPROVAL_ADMIN_ID）だけで、
 決定はリレーキュー（kind="approval_decision"）へ入る。押下後は元の
 メッセージを編集してボタンを無効化し、承認済み／拒否済みを表示する。
+
+BotへのDMも、深志学術ネットワークのメンバーからのものに限り、
+kind="dm_message" として同じキューへ入る（検知と分担判定は
+cogs/ai_reply.py）。返信・silent・release はメンションと同じ経路で、
+返信はDMチャンネルへ投稿される。DMの本文・文脈・添付は、項目が
+done / fallback_done に閉じられた時点でキュー保存分から消去し、
+Bot側のログにも本文や送信者情報を出さない。
 """
 from __future__ import annotations
 
@@ -241,6 +248,17 @@ def kyote_create_payload(*, scenario: str, section: str | None, difficulty: str 
 def kyote_create_content(payload: dict) -> str:
     """リレー項目の content に入れる、連携先が判別できる文字列。"""
     return "[[KYOTE_CREATE]] " + json.dumps(payload, ensure_ascii=False)
+
+
+def dm_attachment_payload(*, filename: str, url: str, size: int,
+                          content_type: str | None) -> dict:
+    """DMの添付ファイルを連携先へ渡す形に整える（形式の制限はしない）。"""
+    return {
+        "filename": Path(filename or "file").name,
+        "url": url,
+        "size": int(size),
+        "content_type": content_type or "",
+    }
 
 
 # ---- /kyote create のDM確認ボタン ----
@@ -471,13 +489,25 @@ class RelayQueue:
 
     async def _transition(self, event_id: str, from_states, to_state: str,
                           **fields) -> dict | None:
-        """状態遷移の共通処理。対象が from_states に無ければ None（変更なし）。"""
+        """状態遷移の共通処理。対象が from_states に無ければ None（変更なし）。
+
+        DM項目（kind="dm_message"）は、done / fallback_done に閉じられた
+        時点で本文・文脈・添付・表示名を保存分から消去する（DMの内容を
+        キューファイルへ残さないため。release で pending へ戻す場合は
+        再処理に必要なので消さない）。
+        """
         async with self._lock:
             item = self._items.get(str(event_id))
             if item is None or item.get("state") not in from_states:
                 return None
             item["state"] = to_state
             item.update(fields)
+            if (item.get("kind") == "dm_message"
+                    and to_state in (STATE_DONE, STATE_FALLBACK_DONE)):
+                item["content"] = ""
+                item["context"] = []
+                item["attachments"] = []
+                item["author"] = ""
             self._save()
             return dict(item)
 
@@ -536,6 +566,7 @@ class RelayService:
             "context": item.get("context", []),
             "kind": item.get("kind", "mention"),
             "payload": item.get("payload", {}),
+            "attachments": item.get("attachments", []),
         } for item in items]
 
     async def reply(self, event_id, text, reaction=None) -> tuple[int, dict]:
@@ -1126,8 +1157,8 @@ class RelayBridge(commands.Cog):
 
     # ---------- ai_reply から使う入口 ----------
 
-    async def enqueue_mention(self, message: discord.Message, question: str) -> bool:
-        """通常メンションをキューへ保存する（直前8件の文脈つき）。"""
+    async def _context_for(self, message: discord.Message) -> list[dict]:
+        """直前8件の文脈（古い順）。取得できなければ空。"""
         context = []
         try:
             async for item in message.channel.history(limit=CONTEXT_MESSAGES,
@@ -1141,6 +1172,10 @@ class RelayBridge(commands.Cog):
         except discord.HTTPException:
             context = []
         context.reverse()
+        return context
+
+    async def enqueue_mention(self, message: discord.Message, question: str) -> bool:
+        """通常メンションをキューへ保存する（直前8件の文脈つき）。"""
         return await self.queue.enqueue({
             "event_id": str(message.id),
             "guild_id": str(message.guild.id) if message.guild else "",
@@ -1149,7 +1184,34 @@ class RelayBridge(commands.Cog):
             "author": message.author.display_name,
             "content": question,
             "created_at": message.created_at.astimezone(JST).isoformat(),
-            "context": context,
+            "context": await self._context_for(message),
+        })
+
+    async def enqueue_dm(self, message: discord.Message, question: str) -> bool:
+        """BotへのDMを kind="dm_message" でキューへ保存する（文脈・添付つき）。
+
+        対象を深志学術ネットワークのメンバーに絞る判定は ai_reply 側で行う。
+        返信・silent・release はメンションと同じ経路で、返信はDMチャンネル
+        へ投稿される。本文・文脈・添付は、項目が閉じられた時点で
+        RelayQueue が保存分から消去する。
+        """
+        return await self.queue.enqueue({
+            "event_id": str(message.id),
+            "kind": "dm_message",
+            "guild_id": "",
+            "channel_id": str(message.channel.id),
+            "author_id": str(message.author.id),
+            "author": message.author.display_name,
+            "content": question,
+            "created_at": message.created_at.astimezone(JST).isoformat(),
+            "context": await self._context_for(message),
+            "attachments": [
+                dm_attachment_payload(
+                    filename=attachment.filename, url=attachment.url,
+                    size=attachment.size,
+                    content_type=attachment.content_type)
+                for attachment in message.attachments
+            ],
         })
 
     async def enqueue_kyote_create(self, ack_message: discord.Message,

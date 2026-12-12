@@ -2,6 +2,7 @@ import json
 import os
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -14,7 +15,8 @@ from cogs.relay_bridge import (APPROVAL_ADMIN_ID, OpsError, RelayBridge,
                                approval_decision_content,
                                approval_decision_payload,
                                approval_disabled_view, approval_result_content,
-                               key_matches, kyote_attachment_payload,
+                               dm_attachment_payload, key_matches,
+                               kyote_attachment_payload,
                                kyote_create_content, kyote_create_payload,
                                kyote_image_attachment_payload,
                                kyote_decision_content, kyote_decision_payload,
@@ -475,6 +477,114 @@ class RelayFallbackTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(ar, "FALLBACK_DELAY_SECONDS", 0):
             await cog._fallback_later(message, "天気は？")
         relay.mark_fallback_done.assert_not_awaited()
+
+
+def make_dm_item(event_id="300", **overrides):
+    item = make_item(event_id, kind="dm_message", guild_id="",
+                     channel_id="6", content="秘密の相談",
+                     context=[{"author_id": "1", "author": "質問者",
+                               "content": "前の発言", "created_at": ""}],
+                     attachments=[{"filename": "a.png",
+                                   "url": "https://example.invalid/a.png",
+                                   "size": 10, "content_type": "image/png"}])
+    item.update(overrides)
+    return item
+
+
+class DmRelayTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "relay_queue.json"
+        self.queue = RelayQueue(self.path)
+        self.posted = []
+
+        async def poster(item, text, reaction):
+            self.posted.append((item, text, reaction))
+            return "777"
+
+        self.service = RelayService(self.queue, poster)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_dm_attachment_payload(self):
+        payload = dm_attachment_payload(
+            filename="dir/a.png", url="https://example.invalid/a.png",
+            size=10, content_type="image/png")
+        self.assertEqual(payload, {
+            "filename": "a.png", "url": "https://example.invalid/a.png",
+            "size": 10, "content_type": "image/png"})
+
+    async def test_enqueue_dm_and_fetch_queue(self):
+        bridge = RelayBridge.__new__(RelayBridge)
+        bridge.queue = self.queue
+        prior = SimpleNamespace(
+            author=SimpleNamespace(id=1, display_name="質問者"),
+            content="前の発言",
+            created_at=datetime(2026, 12, 12, tzinfo=timezone.utc))
+
+        def history(limit, before):
+            async def gen():
+                yield prior
+            return gen()
+
+        message = SimpleNamespace(
+            id=300, guild=None,
+            channel=SimpleNamespace(id=6, history=history),
+            author=SimpleNamespace(id=1, display_name="質問者"),
+            attachments=[SimpleNamespace(
+                filename="a.png", url="https://example.invalid/a.png",
+                size=10, content_type="image/png")],
+            created_at=datetime(2026, 12, 12, tzinfo=timezone.utc))
+        self.assertTrue(await bridge.enqueue_dm(message, "秘密の相談"))
+        items = await self.service.fetch_queue(10)
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual(item["kind"], "dm_message")
+        self.assertEqual(item["event_id"], "300")
+        self.assertEqual(item["guild_id"], "")
+        self.assertEqual(item["channel_id"], "6")
+        self.assertEqual(item["author_id"], "1")
+        self.assertEqual(item["content"], "秘密の相談")
+        self.assertEqual(item["context"][0]["content"], "前の発言")
+        self.assertEqual(item["attachments"][0]["filename"], "a.png")
+
+    async def test_dm_reply_posts_and_scrubs_content(self):
+        await self.queue.enqueue(make_dm_item())
+        await self.service.fetch_queue(10)
+        status, payload = await self.service.reply("300", "返信です")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["message_id"], "777")
+        self.assertEqual(self.posted[0][0]["channel_id"], "6")
+        stored = await self.queue.get("300")
+        self.assertEqual(stored["state"], "done")
+        # DMの本文・文脈・添付・表示名は保存分から消えている
+        self.assertEqual(stored["content"], "")
+        self.assertEqual(stored["context"], [])
+        self.assertEqual(stored["attachments"], [])
+        self.assertEqual(stored["author"], "")
+        saved = self.path.read_text(encoding="utf-8")
+        self.assertNotIn("秘密の相談", saved)
+        self.assertNotIn("前の発言", saved)
+
+    async def test_dm_silent_and_fallback_scrub_content(self):
+        await self.queue.enqueue(make_dm_item("301"))
+        await self.queue.enqueue(make_dm_item("302"))
+        await self.service.fetch_queue(10)
+        self.assertEqual((await self.service.silent("301"))[0], 200)
+        await self.queue.close("302", "fallback_done")
+        for event_id in ("301", "302"):
+            stored = await self.queue.get(event_id)
+            self.assertEqual(stored["content"], "")
+            self.assertEqual(stored["context"], [])
+
+    async def test_dm_release_keeps_content_for_retry(self):
+        await self.queue.enqueue(make_dm_item())
+        await self.service.fetch_queue(10)
+        self.assertEqual((await self.service.release("300"))[0], 200)
+        stored = await self.queue.get("300")
+        self.assertEqual(stored["state"], "pending")
+        self.assertEqual(stored["content"], "秘密の相談")
 
 
 class RelayBridgeSettingsTests(unittest.TestCase):
