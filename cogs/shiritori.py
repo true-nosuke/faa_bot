@@ -543,9 +543,10 @@ class Shiritori(commands.Cog):
                     if term is not None:
                         next_kana = effective_last_kana(term["kana"])
                         try:
-                            await channel.send(format_bot_term(
+                            sent = await channel.send(format_bot_term(
                                 term["kana"], term["kanji"], term["subject"],
                                 next_kana, idle=idle))
+                            await self._react(sent, "✅")
                         except discord.HTTPException:
                             return
                         self.store.record_word(
