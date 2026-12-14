@@ -340,7 +340,8 @@ def fake_relay(queue_get_return=None, enabled=True, enqueue_ok=True):
 
 
 def fake_channel():
-    anchor = SimpleNamespace(id=777, delete=AsyncMock(return_value=None))
+    anchor = SimpleNamespace(id=777, delete=AsyncMock(return_value=None),
+                             add_reaction=AsyncMock(return_value=None))
     channel = SimpleNamespace(
         id=1582034092491284511,
         send=AsyncMock(return_value=anchor),
@@ -416,6 +417,8 @@ class BotTurnRelayTests(unittest.IsolatedAsyncioTestCase):
         # 整えたBotの用語だけが投稿され、重複チェックにも記録される
         sent = [c.args[0] for c in channel.send.await_args_list]
         self.assertTrue(any("## 海\n科目：地理（文系）" in s for s in sent))
+        # Botの投稿にも ✅ が付く
+        channel._anchor.add_reaction.assert_awaited_once_with("✅")
         self.assertTrue(self.cog.store.is_duplicate("うみ"))
         self.cog._groq_json.assert_not_awaited()
 
