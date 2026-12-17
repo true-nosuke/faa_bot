@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from zoneinfo import ZoneInfo
 from datetime import datetime, timezone
 
@@ -604,6 +604,77 @@ class HandleMessageTests(unittest.IsolatedAsyncioTestCase):
                           "Second from user 111."])
         self.assertEqual(own, ["First from user 111.",
                                "Second from user 111."])
+
+    async def test_marked_bot_answer_is_accepted_like_user(self):
+        self.store.start_battle("Theme?", 1, 777, 1, target=5)
+        message = self._message("School uniforms are expensive.",
+                                message_id=2001, user_id=999, is_bot=True)
+        self.cog._bot_answer_ids.add(2001)
+        await self.cog._handle_message(message)
+        message.add_reaction.assert_awaited_once_with("✅")
+        self.assertEqual(self.store.current()["section_count"], 1)
+
+    def _interaction(self, user_id=1, is_admin=False):
+        return SimpleNamespace(
+            user=SimpleNamespace(
+                id=user_id,
+                guild_permissions=SimpleNamespace(administrator=is_admin)),
+            response=SimpleNamespace(send_message=AsyncMock()))
+
+    async def test_say_posts_bot_answer(self):
+        self.store.start_battle("Theme?", 1, 777, 1, target=5)
+        sent = self._message("School uniforms are expensive.",
+                             message_id=2001, user_id=999, is_bot=True)
+        self.channel.send.return_value = sent
+        interaction = self._interaction(user_id=1)
+        await self.cog.debate_say.callback(
+            self.cog, interaction, "School uniforms are expensive.")
+        self.channel.send.assert_awaited_once_with(
+            "School uniforms are expensive.")
+        self.assertEqual(self.store.current()["section_count"], 1)
+        sent.add_reaction.assert_awaited_once_with("✅")
+
+    async def test_say_rejects_invalid_text(self):
+        self.store.start_battle("Theme?", 1, 777, 1, target=5)
+        interaction = self._interaction(user_id=1)
+        await self.cog.debate_say.callback(
+            self.cog, interaction, "これは日本語の発言です")
+        self.channel.send.assert_not_called()
+        self.assertEqual(self.store.current()["section_count"], 0)
+
+    async def test_say_rejects_non_starter(self):
+        self.store.start_battle("Theme?", 1, 777, 1, target=5)
+        interaction = self._interaction(user_id=222)
+        await self.cog.debate_say.callback(
+            self.cog, interaction, "School uniforms are expensive.")
+        self.channel.send.assert_not_called()
+
+    async def test_bot_entry_gets_scored_but_no_affinity(self):
+        battle = self.store.start_battle("Theme?", 1, 777, 1, target=2)
+        self.store.record_answer(1001, 111, "I think uniforms are expensive.")
+        self.store.record_answer(2001, 999, "School uniforms are expensive.")
+        self.assertTrue(self.store.current()["awaiting_scores"])
+        self.store.set_score(1001, {
+            "stance": "pro", "delta": 3,
+            "applied": [{"name": "文法・スペルが正しい", "points": 1}],
+            "comment": "", "correction": ""})
+        self.store.set_score(2001, {
+            "stance": "pro", "delta": 2,
+            "applied": [{"name": "具体例や根拠がある", "points": 2}],
+            "comment": "", "correction": ""})
+        affinity = SimpleNamespace(adjust_by_debate=Mock())
+        self.bot.get_cog = lambda name: affinity if name == "Affinity" else None
+        self.bot.user = SimpleNamespace(id=999)
+        await self.cog._post_section_results(self.channel, battle["run_id"])
+        affinity.adjust_by_debate.assert_called_once()
+        args = affinity.adjust_by_debate.call_args.args
+        self.assertEqual(args[0], 111)
+        self.assertEqual(args[1], 3)
+        totals = [c.args[0] for c in self.channel.send.call_args_list
+                  if c.args[0].startswith("🏁")]
+        self.assertEqual(len(totals), 1)
+        self.assertIn("<@111>", totals[0])
+        self.assertNotIn("<@999>", totals[0])
 
 
 if __name__ == "__main__":

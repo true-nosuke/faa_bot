@@ -22,6 +22,8 @@
   好感度に加算する（上限・下限なし）。投稿から3秒後に次の
   セクションを開始する。全セクション終了後は全員分の合計好感度
   増減を投稿して対戦終了。キューに次の対戦があれば自動で開始する。
+- `/debate say` で Bot 自身に回答させることもできる（開始者か管理者だけ）。
+  Bot の回答もユーザーと同じように受け付けて採点するが、好感度は変えない。
 """
 from __future__ import annotations
 
@@ -497,6 +499,7 @@ class Debate(commands.Cog):
         self._rng = rng or random.Random()
         self._session: aiohttp.ClientSession | None = None
         self._answer_lock = asyncio.Lock()
+        self._bot_answer_ids: set[int] = set()
         self._score_tasks: list[asyncio.Task] = []
         self._section_task: asyncio.Task | None = None
 
@@ -779,12 +782,16 @@ class Debate(commands.Cog):
                 LOGGER.exception("ディベートの採点結果の投稿に失敗")
                 return
         # 好感度を加算する（delta そのまま・上限なし）。
+        # Botの回答は採点結果だけ出し、好感度は変えない。
         affinity = self._affinity_cog()
         now = datetime.now(JST)
+        bot_id = getattr(getattr(self.bot, "user", None), "id", None)
         for entry in entries:
             score = entry.get("score") or {}
             delta = score.get("delta", 0)
             if not delta or affinity is None:
+                continue
+            if bot_id is not None and entry.get("user_id") == bot_id:
                 continue
             try:
                 affinity.adjust_by_debate(entry["user_id"], delta,
@@ -842,10 +849,12 @@ class Debate(commands.Cog):
         await self._handle_message(message)
 
     async def _handle_message(self, message: discord.Message):
-        # Botの投稿（自分含む）は、受付停止期間中でも対象外にする。
+        # Botの投稿は、/debate say で回答させたものだけ対象にする。
         # （セクション結果などのBot投稿に ❌ が付くのを防ぐ）
         if message.author.bot:
-            return
+            if message.id not in self._bot_answer_ids:
+                return
+            self._bot_answer_ids.discard(message.id)
         battle = self.store.current()
         if battle is None:
             return
@@ -998,6 +1007,51 @@ class Debate(commands.Cog):
                 pass
         await interaction.response.send_message(
             "ディベートを中止しました。", ephemeral=True)
+
+    @debate.command(name="say", description="Botにディベートで回答させる")
+    @app_commands.describe(text="Botが発言する英語の意見")
+    async def debate_say(self, interaction: discord.Interaction, text: str):
+        battle = self.store.current()
+        if battle is None:
+            await interaction.response.send_message(
+                "進行中のディベートはありません。",
+                ephemeral=True)
+            return
+        is_admin = bool(getattr(
+            getattr(interaction.user, "guild_permissions", None),
+            "administrator", False))
+        if (interaction.user.id != battle.get("started_by")
+                and not is_admin):
+            await interaction.response.send_message(
+                "Botに回答させられるのは開始者か管理者だけです。",
+                ephemeral=True)
+            return
+        reason = validate_answer((text or "").strip(), is_reply=False)
+        if reason is not None:
+            reason_messages = {
+                "hyphen": "ハイフンを含むものは回答として数えません。",
+                "japanese": "日本語が多いものは回答として数えません。",
+                "empty": "空のメッセージは回答になりません。",
+            }
+            await interaction.response.send_message(
+                reason_messages.get(reason, "その内容は回答として"
+                                    "受け付けられません。"),
+                ephemeral=True)
+            return
+        channel = self._battle_channel()
+        if channel is None:
+            await interaction.response.send_message(
+                "ディベートチャンネルが見つかりません。",
+                ephemeral=True)
+            return
+        await interaction.response.send_message(
+            "Botに回答させます。", ephemeral=True)
+        try:
+            sent = await channel.send(text)
+        except discord.HTTPException:
+            return
+        self._bot_answer_ids.add(sent.id)
+        await self._handle_message(sent)
 
     @debate.command(name="status", description="ディベートの進行状況を表示する")
     async def debate_status(self, interaction: discord.Interaction):
