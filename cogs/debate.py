@@ -16,7 +16,8 @@
   発言（最大3件）・採点ポイント一覧を入れる。
 - 採点結果は20秒ごとに確認し、10分以内に返ってこなければ
   Groq が代わりに採点する。
-- セクション終了から採点投稿までの間は回答を受け付けない
+- セクションが終わったらすぐ「# セクションX終了　採点中」を投稿する。
+  セクション終了から採点投稿までの間は回答を受け付けない
   （届いたものには ❌ を付ける）。
 - セクション終了時、ためた採点を一気に投稿し、delta をそのまま
   好感度に加算する（上限・下限なし）。投稿から3秒後に次の
@@ -171,6 +172,11 @@ def format_accept_reply(section_no: int, remaining: int) -> str:
     if remaining in (1, 2):
         line += f" （残り{remaining}回）"
     return line + "\n-# 採点はセクション終了後送られます"
+
+
+def format_section_end_notice(section_no: int) -> str:
+    """セクション終了直後に出す採点中のお知らせ。"""
+    return f"# セクション{section_no}終了　採点中"
 
 
 def build_score_task_content(theme: str, content: str, author_name: str,
@@ -754,6 +760,17 @@ class Debate(commands.Cog):
         """
         deadline = time.monotonic() + SCORE_TIMEOUT_SECONDS + SECTION_WAIT_BUFFER_SECONDS
         try:
+            # セクションが終わったら、採点結果を待たずにすぐ知らせる。
+            battle = self.store.current()
+            if battle is None or battle.get("run_id") != run_id:
+                return
+            if not battle.get("awaiting_scores"):
+                return
+            try:
+                await channel.send(
+                    format_section_end_notice(battle["section_no"]))
+            except discord.HTTPException:
+                LOGGER.exception("ディベートのセクション終了通知の投稿に失敗")
             while time.monotonic() < deadline:
                 battle = self.store.current()
                 if battle is None or battle.get("run_id") != run_id:

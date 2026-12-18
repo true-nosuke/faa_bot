@@ -20,7 +20,8 @@ from cogs.debate import (
     JAPANESE_RATIO_THRESHOLD, MAX_MESSAGE_CHARS, SCORING_POINT_NAMES,
     SECTION_MAX_COUNT, SECTION_MIN_COUNT, Debate, DebateStore,
     build_bot_answer_task_content, build_score_task_content,
-    format_accept_reply, format_score_entry, format_section_scores,
+    format_accept_reply, format_score_entry, format_section_end_notice,
+    format_section_scores,
     format_totals, japanese_ratio, parse_score_reply, random_section_count,
     reaction_for, split_message, validate_answer,
 )
@@ -109,6 +110,14 @@ class AcceptReplyTests(unittest.TestCase):
 
     def test_no_count_when_zero_remain(self):
         self.assertNotIn("残り", format_accept_reply(2, 0))
+
+
+class SectionEndNoticeTests(unittest.TestCase):
+    def test_notice_text(self):
+        self.assertEqual(format_section_end_notice(1),
+                         "# セクション1終了　採点中")
+        self.assertEqual(format_section_end_notice(3),
+                         "# セクション3終了　採点中")
 
 
 class RandomSectionCountTests(unittest.TestCase):
@@ -586,6 +595,20 @@ class HandleMessageTests(unittest.IsolatedAsyncioTestCase):
         await self.cog._handle_message(second)
         second.add_reaction.assert_awaited_once_with("❌")
         self.assertEqual(self.store.current()["section_count"], 1)
+
+    async def test_section_end_posts_scoring_notice(self):
+        self.store.start_battle("Theme?", 1, 777, 1, target=1)
+        message = self._message("Only answer in this section.",
+                                message_id=1001)
+        await self.cog._handle_message(message)
+        self.assertTrue(self.store.current()["awaiting_scores"])
+        # セクション終了タスクが採点結果を待たずに通知を出す。
+        for _ in range(10):
+            await asyncio.sleep(0)
+            if self.channel.send.await_count:
+                break
+        self.channel.send.assert_awaited_once_with(
+            "# セクション1終了　採点中")
 
     async def test_no_battle_is_ignored(self):
         message = self._message("Hello there.", message_id=1001)
