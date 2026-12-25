@@ -104,6 +104,7 @@ class JudgeTests(unittest.TestCase):
     def test_field_of(self):
         self.assertEqual(field_of("数学"), "理系")
         self.assertEqual(field_of("地理"), "文系")
+        self.assertEqual(field_of("情報"), "理系")
         self.assertIsNone(field_of("不明な科目"))
 
 
@@ -1735,6 +1736,13 @@ class AllinParseTests(unittest.TestCase):
             "英でオールイン": "英語", "オールイン 日史": "日本史",
             "オールイン世界史": "世界史", "世史でオールベット": "世界史",
             "オールイン 公民": "公民", "オールイン 政経": "公民",
+            "オールイン 情報": "情報", "情報Iでオールベット": "情報",
+            "オールイン 音楽": "音楽", "オールイン美術": "美術",
+            "書道でオールベット": "書道", "オールイン 工芸": "工芸",
+            "オールイン 芸術": "芸術", "オールイン 保健体育": "保健体育",
+            "保体でオールイン": "保健体育", "オールイン 保健": "保健",
+            "オールイン 体育": "体育", "オールイン 家庭科": "家庭",
+            "技術でオールベット": "技術",
         }
         for text, subject in cases.items():
             with self.subTest(text=text):
@@ -1749,6 +1757,18 @@ class AllinParseTests(unittest.TestCase):
                          {"subject": None, "ambiguous": True})
         self.assertEqual(parse_allin_request("オールイン 数学と物理"),
                          {"subject": None, "ambiguous": True})
+
+    def test_allin_task_content_thinking_and_strict(self):
+        gen = build_allin_task_content(build_allin_payload(
+            1, "音楽", "お", 50, "文系", []))
+        self.assertIn("思考問題", gen)
+        self.assertIn("定義や意味をそのまま答えさせるのではなく", gen)
+        ans = build_allin_answer_task_content(build_allin_answer_payload(
+            {"user_id": 1, "subject": "数学", "term": "微分係数",
+             "reading": "びぶんけいすう", "meaning": "意味",
+             "question": "問題", "charge": 50}, "回答"))
+        self.assertIn("厳しく採点", ans)
+        self.assertIn("結論だけで理由が無い回答は最大 0.8", ans)
 
     def test_not_allin_post(self):
         self.assertIsNone(parse_allin_request("さんすう"))
