@@ -55,8 +55,8 @@ def collect_entries(messages, target: datetime) -> list:
 
     ユーザーごとに、合図の後の最初の 1 通と、合図の前の最初の 1 通（フライング）
     を拾う。1 人が両方を送った場合は両方入る。ボットや webhook の発言も対象にする。
-    返すのは (kind, author, created_at, content) のリスト（送信順）。
-    kind は "flying" か "ranked"。
+    返すのは (kind, author, created_at, content, is_manual) のリスト（送信順）。
+    kind は "flying" か "ranked"。is_manual は bot・webhook ではない人なら True。
     """
     seen_flying: set = set()
     seen_ranked: set = set()
@@ -66,16 +66,18 @@ def collect_entries(messages, target: datetime) -> list:
         uid = getattr(author, "id", None)
         if uid is None:
             uid = _display(author)
+        is_manual = (not getattr(author, "bot", False)
+                     and getattr(msg, "webhook_id", None) is None)
         if msg.created_at < target:
             if uid in seen_flying:
                 continue
             seen_flying.add(uid)
-            entries.append(("flying", author, msg.created_at, msg.content))
+            entries.append(("flying", author, msg.created_at, msg.content, is_manual))
         else:
             if uid in seen_ranked:
                 continue
             seen_ranked.add(uid)
-            entries.append(("ranked", author, msg.created_at, msg.content))
+            entries.append(("ranked", author, msg.created_at, msg.content, is_manual))
     return entries
 
 
@@ -102,15 +104,16 @@ def format_ranking(entries, target: datetime) -> str:
     t = target.astimezone(JST)
     lines = [f"# AJTCランキング {t.year}/{t.month}/{t.day} {t.hour}:{t.minute:02d}:{t.second:02d}", ""]
     rank = 0
-    for kind, author, created_at, content in entries:
+    for kind, author, created_at, content, is_manual in entries:
         time_str = _time_str(created_at)
         diff = (created_at - target).total_seconds()
+        manual = "《手動》" if is_manual else ""
         if kind == "flying":
-            lines.append(f"**フライング** {_display(author)} {time_str}（{abs(diff):.3f}秒早い）")
+            lines.append(f"**フライング** {_display(author)}{manual} {time_str}（{abs(diff):.3f}秒早い）")
         else:
             rank += 1
             prefix = {1: "## ", 2: "### ", 3: "### "}.get(rank, "")
-            lines.append(f"{prefix}{rank}位 {_display(author)} {time_str}（+{diff:.3f}秒）")
+            lines.append(f"{prefix}{rank}位 {_display(author)}{manual} {time_str}（+{diff:.3f}秒）")
         quote = _quote(content)
         if quote:
             lines.append(quote)
