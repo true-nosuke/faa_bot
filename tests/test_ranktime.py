@@ -133,16 +133,36 @@ class FormatRankingTests(unittest.TestCase):
             "> あけおめ！\n"
             "**フライング** @B《手動》 23:59:59.900（0.100秒早い）\n"
             "> あけおめ\n"
-            "## 1位 @C《手動》 00:00:00.342（+0.342秒）\n"
+            "## 1位 @C《手動》 ~~00:00:00.342（+0.342秒）~~ 00:00:00.192（+0.192秒）\n"
             "> あけおめ\n"
-            "### 2位 @D《手動》 00:00:01.105（+1.105秒）\n"
+            "### 2位 @D《手動》 ~~00:00:01.105（+1.105秒）~~ 00:00:00.955（+0.955秒）\n"
             "> あけおめ\n"
-            "### 3位 @E《手動》 00:00:02.730（+2.730秒）\n"
+            "### 3位 @E《手動》 ~~00:00:02.730（+2.730秒）~~ 00:00:02.580（+2.580秒）\n"
             "> あけおめ\n"
-            "4位 @F《手動》 00:00:03.100（+3.100秒）\n"
+            "4位 @F《手動》 ~~00:00:03.100（+3.100秒）~~ 00:00:02.950（+2.950秒）\n"
             "> あけおめ"
         )
         self.assertEqual(format_ranking(self._fixture(), TARGET), expected)
+
+    def test_handicap_reorders_ranking(self):
+        bot = fake_author(9, "@BOT", bot=True)
+        human = fake_author(1, "@A")
+        msgs = [
+            fake_message(bot, at(0, 0, 0, 100), "bot"),
+            fake_message(human, at(0, 0, 0, 200), "手動"),
+        ]
+        text = format_ranking(collect_entries(msgs, TARGET), TARGET)
+        self.assertIn(
+            "## 1位 @A《手動》 ~~00:00:00.200（+0.200秒）~~ 00:00:00.050（+0.050秒）", text)
+        self.assertIn("### 2位 @BOT 00:00:00.100（+0.100秒）", text)
+
+    def test_flying_manual_not_corrected(self):
+        a = fake_author(1, "@A")
+        msgs = [fake_message(
+            a, at(23, 59, 59, 900, year=2026, month=12, day=31), "フライング")]
+        text = format_ranking(collect_entries(msgs, TARGET), TARGET)
+        self.assertIn("**フライング** @A《手動》 23:59:59.900（0.100秒早い）", text)
+        self.assertNotIn("~~", text)
 
     def test_bot_and_webhook_have_no_manual_mark(self):
         bot = fake_author(9, "@BOT", bot=True)
@@ -166,7 +186,8 @@ class FormatRankingTests(unittest.TestCase):
         entries = collect_entries([fake_message(a, at(0, 0, 0, 500), "")], TARGET)
         text = format_ranking(entries, TARGET)
         self.assertNotIn(">", text)
-        self.assertIn("## 1位 @A《手動》 00:00:00.500（+0.500秒）", text)
+        self.assertIn(
+            "## 1位 @A《手動》 ~~00:00:00.500（+0.500秒）~~ 00:00:00.350（+0.350秒）", text)
 
     def test_long_content_truncated(self):
         a = fake_author(1, "@A")

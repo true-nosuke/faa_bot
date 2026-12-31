@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import discord
@@ -23,6 +23,7 @@ DEFAULT_WINDOW_MINUTES = 5
 MAX_FETCH = 200  # 履歴取得の上限（早い方から数えるため早押しには十分）
 CONTENT_LEN = 100  # 引用するメッセージ内容の上限（1行目だけ）
 MESSAGE_LIMIT = 2000  # Discord の 1 メッセージあたりの文字数上限
+HANDICAP = timedelta(milliseconds=150)  # 手動の人のハンデ補正（記録から引く）
 
 TARGET_RE = re.compile(
     r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$"
@@ -97,14 +98,27 @@ def _quote(content: str) -> str:
     return f"> {text}"
 
 
+def _effective_time(created_at: datetime, is_manual: bool) -> datetime:
+    """ランキング用の時刻。手動の人は記録からハンデ 150ms を引く。"""
+    return created_at - HANDICAP if is_manual else created_at
+
+
 def format_ranking(entries, target: datetime) -> str:
-    """エントリー一覧を仕様のフォーマットの文字列にする。0 件ならその旨だけ返す。"""
+    """エントリー一覧を仕様のフォーマットの文字列にする。0 件ならその旨だけ返す。
+
+    フライングは記録順のまま、補正なし。ランキング対象は補正後の時刻で
+    並べ直す。手動の人のエントリーは元の記録に打ち消し線を入れて補正後の
+    記録を併記する。フライングかどうかの判定は記録時刻のままで行う。
+    """
     if not entries:
         return "該当するメッセージがありませんでした。"
     t = target.astimezone(JST)
     lines = [f"# AJTCランキング {t.year}/{t.month}/{t.day} {t.hour}:{t.minute:02d}:{t.second:02d}", ""]
+    flying = [e for e in entries if e[0] == "flying"]
+    ranked = [e for e in entries if e[0] == "ranked"]
+    ranked.sort(key=lambda e: _effective_time(e[2], e[4]))
     rank = 0
-    for kind, author, created_at, content, is_manual in entries:
+    for kind, author, created_at, content, is_manual in flying + ranked:
         time_str = _time_str(created_at)
         diff = (created_at - target).total_seconds()
         manual = "《手動》" if is_manual else ""
@@ -113,7 +127,15 @@ def format_ranking(entries, target: datetime) -> str:
         else:
             rank += 1
             prefix = {1: "## ", 2: "### ", 3: "### "}.get(rank, "")
-            lines.append(f"{prefix}{rank}位 {_display(author)}{manual} {time_str}（+{diff:.3f}秒）")
+            if is_manual:
+                corrected = _effective_time(created_at, True)
+                corr_str = _time_str(corrected)
+                corr_diff = (corrected - target).total_seconds()
+                lines.append(
+                    f"{prefix}{rank}位 {_display(author)}{manual} "
+                    f"~~{time_str}（+{diff:.3f}秒）~~ {corr_str}（{corr_diff:+.3f}秒）")
+            else:
+                lines.append(f"{prefix}{rank}位 {_display(author)}{manual} {time_str}（+{diff:.3f}秒）")
         quote = _quote(content)
         if quote:
             lines.append(quote)
@@ -167,7 +189,6 @@ class RankTime(commands.Cog):
             return
         await interaction.response.defer()
         start = parsed.astimezone(timezone.utc)
-        from datetime import timedelta
         before = start + timedelta(minutes=window)
         after = start - timedelta(minutes=window)
         try:
