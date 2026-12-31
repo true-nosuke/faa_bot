@@ -13,7 +13,7 @@ from cogs.ai_reply import AIReply
 from cogs import affinity as affinity_module
 from cogs.affinity import Affinity
 from cogs.relay_bridge import (AFFINITY_AUTO_MAX_AMOUNT, APPROVAL_ADMIN_ID,
-                               OpsError, RelayBridge,
+                               OpsError, RelayBridge, RevealStore,
                                RelayQueue, RelayService,
                                approval_decision_content,
                                approval_decision_payload,
@@ -26,6 +26,7 @@ from cogs.relay_bridge import (AFFINITY_AUTO_MAX_AMOUNT, APPROVAL_ADMIN_ID,
                                parse_affinity_adjust_payload,
                                parse_approval_button_custom_id,
                                parse_kyote_button_custom_id,
+                               parse_reveal_button_custom_id,
                                parse_shiritori_correct_payload)
 
 
@@ -1193,6 +1194,112 @@ class EnqueueTaskTests(unittest.IsolatedAsyncioTestCase):
         item = bridge.queue.enqueue.await_args.args[0]
         self.assertEqual(item["payload"], {})
         self.assertEqual(item["author_id"], "")
+
+
+class RevealButtonTests(unittest.TestCase):
+    def test_parse_valid_custom_id(self):
+        self.assertEqual(
+            parse_reveal_button_custom_id("reveal:weekday-grid-20261231_v2"),
+            {"reveal_id": "weekday-grid-20261231_v2"})
+
+    def test_parse_rejects_malformed_custom_ids(self):
+        for custom_id in (
+            "reveal:",                 # empty reveal id
+            "reveal:a:b",              # too many parts
+            "reveal:req.1",            # dot not allowed
+            "reveal:req 1",            # space not allowed
+            "reveal:" + "a" * 81,      # too long
+            "kyote:pool:C0001:1:2",    # other button kind
+            None,
+            123,
+        ):
+            with self.subTest(custom_id=custom_id):
+                self.assertIsNone(parse_reveal_button_custom_id(custom_id))
+
+    def test_store_register_and_reload(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reveal.json"
+            store = RevealStore(path)
+            status, payload = store.register(
+                {"reveal_id": "grid-v2", "text": " 回答とscript "})
+            self.assertEqual(status, 200)
+            self.assertEqual(payload, {"ok": True, "reveal_id": "grid-v2"})
+            reloaded = RevealStore(path)
+            self.assertEqual(reloaded.get("grid-v2")["text"], "回答とscript")
+            self.assertIsNone(reloaded.get("unknown"))
+
+    def test_store_rejects_invalid_registration(self):
+        with TemporaryDirectory() as tmp:
+            store = RevealStore(Path(tmp) / "reveal.json")
+            for body in (
+                {"reveal_id": "bad.id", "text": "x"},
+                {"reveal_id": "", "text": "x"},
+                {"reveal_id": "ok", "text": ""},
+                {"reveal_id": "ok", "text": "  "},
+                {"reveal_id": "ok", "text": "あ" * 8001},
+                {"reveal_id": "ok"},
+            ):
+                with self.subTest(body=str(body)[:40]):
+                    status, _ = store.register(body)
+                    self.assertEqual(status, 400)
+            self.assertIsNone(store.get("ok"))
+
+
+def make_reveal_interaction(custom_id, user_id=12345):
+    return SimpleNamespace(
+        id=999,
+        guild_id=1,
+        channel_id=222,
+        user=SimpleNamespace(id=user_id, display_name="利用者",
+                             send=AsyncMock()),
+        data={"custom_id": custom_id},
+        message=SimpleNamespace(id=111, content="音声", components=[]),
+        response=SimpleNamespace(send_message=AsyncMock(),
+                                 edit_message=AsyncMock()),
+    )
+
+
+class RevealButtonListenerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.cog = RelayBridge(SimpleNamespace(config={
+            "RELAY_KEY": "secret",
+            "RELAY_QUEUE_PATH": str(Path(self.tmp.name) / "q.json"),
+            "RELAY_REVEAL_PATH": str(Path(self.tmp.name) / "reveal.json"),
+        }))
+        self.cog.enabled = True
+        self.cog.reveal_store.register(
+            {"reveal_id": "grid-v2", "text": "回答です\nscriptです"})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    async def test_press_dms_answer_and_script_to_presser(self):
+        interaction = make_reveal_interaction("reveal:grid-v2")
+        await self.cog.on_interaction(interaction)
+        interaction.user.send.assert_awaited_once_with(
+            content="回答です\nscriptです")
+        interaction.response.send_message.assert_awaited_once_with(
+            "回答とscriptをDMで送りました。", ephemeral=True)
+        self.assertFalse(self.cog.queue.has_pending())
+
+    async def test_second_press_within_cooldown_does_not_resend(self):
+        first = make_reveal_interaction("reveal:grid-v2")
+        await self.cog.on_interaction(first)
+        second = make_reveal_interaction("reveal:grid-v2")
+        await self.cog.on_interaction(second)
+        second.user.send.assert_not_awaited()
+        second.response.send_message.assert_awaited_once_with(
+            "回答とscriptは送信済みです。DMを確認してください。",
+            ephemeral=True)
+
+    async def test_unknown_reveal_id_gets_error(self):
+        interaction = make_reveal_interaction("reveal:unknown")
+        await self.cog.on_interaction(interaction)
+        interaction.user.send.assert_not_awaited()
+        interaction.response.send_message.assert_awaited_once_with(
+            "このボタンは使えません。", ephemeral=True)
+
 
 if __name__ == "__main__":
     unittest.main()

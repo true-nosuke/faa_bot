@@ -51,6 +51,13 @@ API（キーは X-Relay-Key ヘッダー。/relay/flag のみ未認証）:
                              ロールに応じた好感度を加減する。dm_text（答え・
                              スクリプト・解説）があれば、初回回答した本人へ
                              DMで送る（DMが閉じていれば送らず判定だけ行う）
+  POST /relay/reveal/register {reveal_id, text}
+                             回答・script送信ボタン（custom_id:
+                             reveal:<reveal_id>）で送る本文を登録する。
+                             ボタンが押されたら、押した本人へ本文をDMで
+                             送る（回答機能なしのリスニング等で、答えと
+                             scriptだけを後から見せる用途）。誰でも何度でも
+                             押せるが、同じ人への再送は60秒に1回まで
 
 読み上げ（TTS）も同じサーバーで受け渡す。生成はこのVMでは行わず、
 Muse の VM 上の常駐デーモンが VOICEVOX で生成して音声ファイルを戻し、
@@ -212,6 +219,9 @@ SHIRITORI_CORRECT_TERM_MAX_CHARS = 100     # /relay/shiritori-correct の用語�
 SHIRITORI_CORRECT_READING_MAX_CHARS = 100  # 同・読みの上限
 SHIRITORI_CORRECT_SUBJECT_MAX_CHARS = 50   # 同・科目名の上限
 QUIZ_DM_TEXT_MAX_CHARS = 8000  # 回答後DM（答え・スクリプト・解説）の上限。2000字ごとに分割送信
+REVEAL_FILE_DEFAULT = Path(__file__).parent.parent / "relay_reveal.json"
+REVEAL_TEXT_MAX_CHARS = 8000  # 回答・script送信ボタンでDMする本文の上限。2000字ごとに分割送信
+REVEAL_RESEND_COOLDOWN_SECONDS = 60  # 同じ人への回答・script再送の最短間隔
 # 個人別の好感度上書き（user_id: (正解時, 不正解時)）。ロール判定より優先する。
 # こんにゃく（管理者指定、2026-12-09）: 正解+55000000 / 不正解-55500000
 QUIZ_USER_OVERRIDES = {"1226415364582412309": (55000000, -55500000)}
@@ -740,6 +750,73 @@ def approval_disabled_view(message, request_id: str) -> discord.ui.View:
             label="拒否", style=discord.ButtonStyle.danger,
             custom_id=f"approval:reject:{request_id}", disabled=True))
     return view
+
+
+# ---- 回答・script送信ボタン ----
+# custom_id 形式: reveal:<reveal_id>
+# reveal_id は英数字・ハイフン・アンダースコア（1〜80文字）。
+# 本文は POST /relay/reveal/register で先に登録し、ボタンが押されたら
+# 押した本人へDMで送る。チャンネルへは投稿しない。
+_REVEAL_BUTTON_ID_RE = re.compile(r"^reveal:([A-Za-z0-9_-]{1,80})$")
+_REVEAL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+
+
+def parse_reveal_button_custom_id(custom_id) -> dict | None:
+    """回答・script送信ボタンの custom_id を分解する。不正なら None。"""
+    if not isinstance(custom_id, str):
+        return None
+    match = _REVEAL_BUTTON_ID_RE.match(custom_id)
+    if match is None:
+        return None
+    return {"reveal_id": match.group(1)}
+
+
+class RevealStore:
+    """回答・script送信ボタンで送る本文の登録。JSONファイルに永続化する。"""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._reveals: dict[str, dict] = {}
+        self._load()
+
+    def _load(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        reveals = data.get("reveals") if isinstance(data, dict) else None
+        if isinstance(reveals, dict):
+            self._reveals = {str(k): v for k, v in reveals.items()
+                             if isinstance(v, dict)}
+
+    def _save(self):
+        text = json.dumps({"reveals": self._reveals}, ensure_ascii=False,
+                          indent=1)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def register(self, body: dict) -> tuple[int, dict]:
+        reveal_id = str(body.get("reveal_id") or "").strip()
+        if not _REVEAL_ID_RE.match(reveal_id):
+            return 400, {"error": "reveal_id must be 1-80 chars of "
+                                  "letters, digits, '-' or '_'"}
+        text = body.get("text")
+        if not isinstance(text, str) or not text.strip() \
+                or len(text) > REVEAL_TEXT_MAX_CHARS:
+            return 400, {"error": "text must be a non-empty string of at "
+                                  "most 8000 characters"}
+        self._reveals[reveal_id] = {
+            "reveal_id": reveal_id,
+            "text": text.strip(),
+            "created_at": datetime.now(JST).isoformat(),
+        }
+        self._save()
+        return 200, {"ok": True, "reveal_id": reveal_id}
+
+    def get(self, reveal_id: str) -> dict | None:
+        reveal = self._reveals.get(str(reveal_id))
+        return reveal if isinstance(reveal, dict) else None
 
 
 class RelayQueue:
@@ -1918,6 +1995,9 @@ class RelayBridge(commands.Cog):
             on_job_finished=self._voice_job_finished)
         quiz_path = setting("RELAY_QUIZ_PATH", str(QUIZ_FILE_DEFAULT))
         self.quiz_store = ListeningQuizStore(quiz_path)
+        reveal_path = setting("RELAY_REVEAL_PATH", str(REVEAL_FILE_DEFAULT))
+        self.reveal_store = RevealStore(reveal_path)
+        self._reveal_last_sent: dict[tuple[str, str], float] = {}
         self._quiz_lock = asyncio.Lock()
         self._approval_lock = asyncio.Lock()
         self.enabled = False
@@ -1948,6 +2028,8 @@ class RelayBridge(commands.Cog):
             app.router.add_post("/relay/shiritori-correct",
                                 self._handle_shiritori_correct)
             app.router.add_post("/relay/quiz/register", self._handle_quiz_register)
+            app.router.add_post("/relay/reveal/register",
+                                self._handle_reveal_register)
             app.router.add_post("/tts/enqueue", self._handle_tts_enqueue)
         if self.tts_key:
             app.router.add_get("/tts/flag", self._handle_tts_flag)
@@ -2370,6 +2452,15 @@ class RelayBridge(commands.Cog):
         status, payload = self.quiz_store.register(body)
         return web.json_response(payload, status=status)
 
+    async def _handle_reveal_register(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await self._json_body(request)
+        if body is None:
+            return web.json_response({"error": "json body is required"}, status=400)
+        status, payload = self.reveal_store.register(body)
+        return web.json_response(payload, status=status)
+
     async def _remove_quiz_reaction(
             self, payload: discord.RawReactionActionEvent) -> None:
         """回答者のリアクションを消す。失敗しても判定には影響させない。"""
@@ -2385,7 +2476,7 @@ class RelayBridge(commands.Cog):
 
     @commands.Cog.listener()
     async def on_interaction(self, interaction: discord.Interaction):
-        """確認ボタン（kyote:... / approval:...）だけを受け付ける。
+        """確認ボタン（kyote:... / approval:... / reveal:...）だけを受け付ける。
 
         kyote は作成者本人、approval は管理者本人だけが操作でき、操作は
         リレーキュー（kind="kyote_decision" / "approval_decision"）へ
@@ -2398,6 +2489,9 @@ class RelayBridge(commands.Cog):
         custom_id = data.get("custom_id") if isinstance(data, dict) else None
         if custom_id and str(custom_id).startswith("approval:"):
             await self._on_approval_interaction(interaction, custom_id)
+            return
+        if custom_id and str(custom_id).startswith("reveal:"):
+            await self._on_reveal_interaction(interaction, custom_id)
             return
         if not custom_id or not str(custom_id).startswith("kyote:"):
             return
@@ -2427,6 +2521,42 @@ class RelayBridge(commands.Cog):
             return
         await interaction.response.send_message(
             KYOTE_DECISION_ACKS[parsed["decision"]], ephemeral=True)
+
+    async def _on_reveal_interaction(self, interaction: discord.Interaction,
+                                     custom_id) -> None:
+        """回答・script送信ボタン（reveal:...）を受け付ける。
+
+        登録済みの本文を、押した本人へDMで送る。チャンネルへは投稿せず、
+        結果は ephemeral で伝える。同じ人への再送は
+        REVEAL_RESEND_COOLDOWN_SECONDS に1回まで（連打対策）。
+        """
+        parsed = parse_reveal_button_custom_id(custom_id)
+        reveal = self.reveal_store.get(parsed["reveal_id"]) if parsed else None
+        text = str((reveal or {}).get("text") or "").strip()
+        if not text:
+            await interaction.response.send_message(
+                "このボタンは使えません。", ephemeral=True)
+            return
+        key = (parsed["reveal_id"], str(interaction.user.id))
+        now = time.monotonic()
+        last = self._reveal_last_sent.get(key, 0.0)
+        if now - last < REVEAL_RESEND_COOLDOWN_SECONDS:
+            await interaction.response.send_message(
+                "回答とscriptは送信済みです。DMを確認してください。",
+                ephemeral=True)
+            return
+        self._reveal_last_sent[key] = now
+        try:
+            for chunk in quiz_dm_chunks(text):
+                await interaction.user.send(content=chunk)
+        except discord.HTTPException:
+            LOGGER.exception("回答・scriptのDM送信に失敗しました")
+            await interaction.response.send_message(
+                "DMを送れませんでした。BotへのDMを開いてから、"
+                "もう一度押してください。", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            "回答とscriptをDMで送りました。", ephemeral=True)
 
     async def _on_approval_interaction(self, interaction: discord.Interaction,
                                        custom_id) -> None:
